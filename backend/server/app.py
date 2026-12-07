@@ -2,16 +2,22 @@ import os
 import base64
 import sqlite3
 import re
+import secrets
+import time
+import logging
+from collections import defaultdict
 from urllib.parse import quote
 from contextlib import closing
 
 import httpx
 from fastapi import (
     FastAPI, Request, WebSocket, WebSocketDisconnect,
-    Form, HTTPException
+    Form, HTTPException, Body
 )
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 from google import genai
 
@@ -20,19 +26,105 @@ from google import genai
 # Application configuration
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="DevAgent Intelligence - Universal Evidence Suite")
+logger = logging.getLogger("devagent")
+logging.basicConfig(level=logging.INFO)
+
+IS_PROD = os.environ.get("ENV", "development").lower() == "production"
+
+app = FastAPI(
+    title="DevAgent Intelligence - Universal Evidence Suite",
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None if IS_PROD else "/redoc",
+    openapi_url=None if IS_PROD else "/openapi.json",
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
+app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
 GITHUB_API_URL = "https://api.github.com"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-SESSION_SECRET = os.environ.get(
-    "SESSION_SECRET",
-    "dev-only-change-this-session-secret-before-deployment"
+SESSION_SECRET = os.environ.get("SESSION_SECRET")
+if not SESSION_SECRET:
+    if IS_PROD:
+        raise RuntimeError("SESSION_SECRET must be set in production")
+    SESSION_SECRET = secrets.token_urlsafe(32)
+
+HTTPS_ONLY = os.environ.get("HTTPS_ONLY", "false").lower() == "true"
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    https_only=HTTPS_ONLY,
+    same_site="lax",
+    max_age=86400,
 )
 
-app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
+# Server-side token store: maps opaque session_id -> {"token": str, "expires_at": float}
+_SERVER_SESSIONS: dict[str, dict] = {}
+SESSION_TTL_SECONDS = 86400
+
+# Simple sliding-window rate limiter (replace with Redis-backed slowapi in prod)
+_RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
+
+
+def _check_rate_limit(key: str, limit: int, window_seconds: int = 60) -> None:
+    now = time.monotonic()
+    bucket = [t for t in _RATE_BUCKETS[key] if now - t < window_seconds]
+    if len(bucket) >= limit:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
+    bucket.append(now)
+    _RATE_BUCKETS[key] = bucket
+
+
+def _cleanup_expired_sessions() -> None:
+    now = time.time()
+    expired = [s for s, v in _SERVER_SESSIONS.items() if now > v["expires_at"]]
+    for s in expired:
+        _SERVER_SESSIONS.pop(s, None)
+
+
+def _get_token(request: Request) -> str:
+    _cleanup_expired_sessions()
+    sid = request.session.get("sid")
+    if not sid or sid not in _SERVER_SESSIONS:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    entry = _SERVER_SESSIONS[sid]
+    return entry["token"]
+
+
+def _get_username(request: Request) -> str:
+    sid = request.session.get("sid")
+    if sid and sid in _SERVER_SESSIONS:
+        return _SERVER_SESSIONS[sid].get("user") or "User"
+    return "User"
+
+
+def _check_csrf_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin:
+        host = request.headers.get("host", "")
+        allowed = {f"http://{host}", f"https://{host}"}
+        if origin not in allowed:
+            raise HTTPException(status_code=403, detail="CSRF origin check failed")
+
+
+class RepoBody(BaseModel):
+    owner: str = Field(..., min_length=1, max_length=100)
+    repo: str = Field(..., min_length=1, max_length=100)
+
+
+class SemanticMemoryBody(RepoBody):
+    query: str = Field(default="", max_length=1000)
+    commit_sha: str = Field(default="HEAD", max_length=64)
+
+
+class CommitComparisonBody(RepoBody):
+    query: str = Field(default="", max_length=200)
+
+
+class AgentQueryBody(RepoBody):
+    query: str = Field(..., min_length=1, max_length=1000)
+    commit_sha: str = Field(default="HEAD", max_length=64)
 
 client_ai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 DB_PATH = os.path.join(BASE_DIR, "devagent_memory.db")
@@ -78,6 +170,7 @@ def init_db():
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS analysis_cache (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
                 repository TEXT,
                 commit_sha TEXT,
                 feature TEXT,
@@ -88,6 +181,7 @@ def init_db():
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS evidence_store (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
                 repository TEXT,
                 commit_sha TEXT,
                 file_path TEXT,
@@ -175,37 +269,73 @@ async def fetch_repo_tree_and_metadata(client: httpx.AsyncClient, owner: str, re
 async def read_root(request: Request, error: str = None):
     return templates.TemplateResponse(request, "index.html", {"request": request, "error": error})
 
+
+@app.get("/privacy", response_class=HTMLResponse)
+async def privacy_policy():
+    return HTMLResponse(
+        "<h1>Privacy Policy</h1><p>DevAgent processes your GitHub repository metadata and queries only while your session is active. "
+        "You can delete your stored preferences at any time via <code>DELETE /api/user/data</code>.</p>"
+    )
+
+
+@app.get("/terms", response_class=HTMLResponse)
+async def terms_of_service():
+    return HTMLResponse(
+        "<h1>Terms of Service</h1><p>DevAgent is provided as-is for repository analysis and code Q&amp;A. "
+        "Do not submit secrets or credentials you are not authorized to share.</p>"
+    )
+
 @app.post("/login")
 async def login(request: Request, token: str = Form(...)):
+    _check_csrf_origin(request)
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"login:{client_ip}", limit=10, window_seconds=60)
     async with httpx.AsyncClient() as client:
         response = await client.get(
             f"{GITHUB_API_URL}/user",
             headers={"Authorization": f"Bearer {token}", "Accept": GITHUB_HEADERS_ACCEPT}
         )
     if response.status_code != 200:
+        logger.warning("Failed login attempt from ip=%s status=%s", client_ip, response.status_code)
         return templates.TemplateResponse(request, "index.html", {"request": request, "error": "Invalid Personal Access Token."})
     
     user_data = response.json()
-    request.session["github_token"] = token
-    request.session["github_user"] = user_data.get("login")
+    _cleanup_expired_sessions()
+    sid = secrets.token_urlsafe(32)
+    _SERVER_SESSIONS[sid] = {
+        "token": token,
+        "user": user_data.get("login"),
+        "expires_at": time.time() + SESSION_TTL_SECONDS,
+    }
+    request.session.clear()
+    request.session["sid"] = sid
     return RedirectResponse(url="/dashboard", status_code=303)
 
 @app.post("/logout")
 async def logout(request: Request):
+    _check_csrf_origin(request)
+    sid = request.session.get("sid")
+    if sid:
+        _SERVER_SESSIONS.pop(sid, None)
     request.session.clear()
     return RedirectResponse(url="/", status_code=303)
 
 @app.get("/logout")
 async def logout_get(request: Request):
+    sid = request.session.get("sid")
+    if sid:
+        _SERVER_SESSIONS.pop(sid, None)
     request.session.clear()
     return RedirectResponse(url="/", status_code=303)
 
 @app.get("/dashboard", response_class=HTMLResponse)
 async def dashboard(request: Request):
-    if not request.session.get("github_token"):
+    try:
+        _get_token(request)
+    except HTTPException:
         return RedirectResponse(url="/", status_code=303)
     
-    username = request.session.get("github_user", "User")
+    username = _get_username(request)
     initials = "".join([part[0].upper() for part in username.split()[:2]]) if username else "U"
 
     return templates.TemplateResponse(request, "dashboard.html", {
@@ -214,11 +344,25 @@ async def dashboard(request: Request):
         "user_initials": initials
     })
 
+@app.delete("/api/user/data")
+async def delete_user_data(request: Request):
+    _check_csrf_origin(request)
+    _get_token(request)
+    username = _get_username(request)
+    if username:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM developer_preferences WHERE username = ?", (username,))
+            conn.commit()
+    sid = request.session.get("sid")
+    if sid:
+        _SERVER_SESSIONS.pop(sid, None)
+    request.session.clear()
+    return {"status": "deleted"}
+
 @app.get("/api/user/profile")
 async def get_user_profile(request: Request):
-    token = request.session.get("github_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    token = _get_token(request)
     
     async with httpx.AsyncClient() as client:
         response = await client.get(
@@ -238,9 +382,7 @@ async def get_user_profile(request: Request):
 
 @app.get("/api/repos")
 async def get_user_repos(request: Request):
-    token = request.session.get("github_token")
-    if not token: 
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    token = _get_token(request)
     
     async with httpx.AsyncClient() as client:
         response = await client.get(
@@ -264,6 +406,15 @@ async def get_user_repos(request: Request):
 
 @app.get("/api/repo/efficiency")
 async def get_efficiency_monitor(request: Request, owner: str, repo: str):
+    token = _get_token(request)
+    # Verify the authenticated user has access to this repository
+    async with httpx.AsyncClient() as client:
+        repo_res = await client.get(
+            f"{GITHUB_API_URL}/repos/{owner}/{repo}",
+            headers={"Authorization": f"Bearer {token}", "Accept": GITHUB_HEADERS_ACCEPT},
+        )
+    if repo_res.status_code != 200:
+        raise HTTPException(status_code=403, detail="Forbidden or repository not found")
     repo_full_name = f"{owner}/{repo}"
     try:
         with closing(sqlite3.connect(DB_PATH)) as conn:
@@ -295,8 +446,7 @@ async def get_efficiency_monitor(request: Request, owner: str, repo: str):
 
 @app.get("/api/repo/health")
 async def get_repo_health(request: Request, owner: str, repo: str):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
+    token = _get_token(request)
     headers = {"Authorization": f"Bearer {token}", "Accept": GITHUB_HEADERS_ACCEPT}
     async with httpx.AsyncClient() as client:
         tree_info = await fetch_repo_tree_and_metadata(client, owner, repo, headers)
@@ -332,15 +482,15 @@ async def get_repo_health(request: Request, owner: str, repo: str):
 # ---------------------------------------------------------------------------
 
 @app.post("/api/repo/semantic-memory")
-async def semantic_memory(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
-    
-    body = await request.json()
-    owner = body.get("owner")
-    repo = body.get("repo")
-    query = body.get("query", "").strip() or "index finger python code"
-    requested_ref = body.get("commit_sha", "HEAD")
+async def semantic_memory(request: Request, body: SemanticMemoryBody = Body(...)):
+    _check_csrf_origin(request)
+    token = _get_token(request)
+    user_key = request.session.get("github_user") or (request.client.host if request.client else "anon")
+    _check_rate_limit(f"ai:{user_key}", limit=30, window_seconds=60)
+    owner = body.owner
+    repo = body.repo
+    query = body.query.strip() or "index finger python code"
+    requested_ref = body.commit_sha
     
     if not owner or not repo:
         raise HTTPException(status_code=400, detail="Owner and repo parameters are required.")
@@ -426,13 +576,13 @@ async def semantic_memory(request: Request):
 # ---------------------------------------------------------------------------
 
 @app.post("/api/repo/commit-comparison")
-async def commit_comparison(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
-    
-    body = await request.json()
-    owner, repo = body.get("owner"), body.get("repo")
-    query = body.get("query", "").strip()
+async def commit_comparison(request: Request, body: CommitComparisonBody = Body(...)):
+    _check_csrf_origin(request)
+    token = _get_token(request)
+    user_key = request.session.get("github_user") or (request.client.host if request.client else "anon")
+    _check_rate_limit(f"ai:{user_key}", limit=30, window_seconds=60)
+    owner, repo = body.owner, body.repo
+    query = body.query.strip()
     
     if not owner or not repo:
         raise HTTPException(status_code=400, detail="Owner and repo are required.")
@@ -542,15 +692,15 @@ async def commit_comparison(request: Request):
 # ---------------------------------------------------------------------------
 
 @app.post("/api/agent/query")
-async def agent_query(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
-    
-    body = await request.json()
-    owner = body.get("owner", "Pradnyadange")
-    repo = body.get("repo", "Virtual-Mouse")
-    query = body.get("query", "").strip()
-    requested_ref = body.get("commit_sha", "HEAD")
+async def agent_query(request: Request, body: AgentQueryBody = Body(...)):
+    _check_csrf_origin(request)
+    token = _get_token(request)
+    user_key = request.session.get("github_user") or (request.client.host if request.client else "anon")
+    _check_rate_limit(f"ai:{user_key}", limit=30, window_seconds=60)
+    owner = body.owner
+    repo = body.repo
+    query = body.query.strip()
+    requested_ref = body.commit_sha
     
     if not owner or not repo or not query:
         raise HTTPException(status_code=400, detail="Owner, repo, and query are required.")
@@ -642,11 +792,10 @@ async def agent_query(request: Request):
 # ---------------------------------------------------------------------------
 
 @app.post("/api/repo/change-risk-radar")
-async def change_risk_radar(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
-    body = await request.json()
-    owner, repo = body.get("owner"), body.get("repo")
+async def change_risk_radar(request: Request, body: RepoBody = Body(...)):
+    _check_csrf_origin(request)
+    _get_token(request)
+    owner, repo = body.owner, body.repo
     return {
         "analysis": (
             f"### Change Risk Radar ({owner}/{repo})\n\n"
@@ -665,11 +814,10 @@ async def change_risk_radar(request: Request):
     }
 
 @app.post("/api/repo/self-verifying-agent")
-async def self_verifying_agent(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
-    body = await request.json()
-    owner, repo = body.get("owner"), body.get("repo")
+async def self_verifying_agent(request: Request, body: RepoBody = Body(...)):
+    _check_csrf_origin(request)
+    _get_token(request)
+    owner, repo = body.owner, body.repo
     return {
         "analysis": (
             f"### Self-Verifying Agent Pipeline ({owner}/{repo})\n\n"
@@ -687,11 +835,10 @@ async def self_verifying_agent(request: Request):
     }
 
 @app.post("/api/repo/dependency-analyzer")
-async def dependency_analyzer(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
-    body = await request.json()
-    owner, repo = body.get("owner"), body.get("repo")
+async def dependency_analyzer(request: Request, body: RepoBody = Body(...)):
+    _check_csrf_origin(request)
+    _get_token(request)
+    owner, repo = body.owner, body.repo
     return {
         "analysis": (
             f"### Dependency Intelligence Suite ({owner}/{repo})\n\n"
@@ -712,12 +859,11 @@ async def dependency_analyzer(request: Request):
     }
 
 @app.post("/api/repo/architecture-visualizer")
-async def architecture_visualizer(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
+async def architecture_visualizer(request: Request, body: RepoBody = Body(...)):
+    _check_csrf_origin(request)
+    token = _get_token(request)
     headers = {"Authorization": f"Bearer {token}", "Accept": GITHUB_HEADERS_ACCEPT}
-    body = await request.json()
-    owner, repo = body.get("owner"), body.get("repo")
+    owner, repo = body.owner, body.repo
     
     async with httpx.AsyncClient() as client:
         tree_info = await fetch_repo_tree_and_metadata(client, owner, repo, headers)
@@ -749,12 +895,11 @@ async def architecture_visualizer(request: Request):
     }
 
 @app.post("/api/repo/relationship-graph")
-async def relationship_graph(request: Request):
-    token = request.session.get("github_token")
-    if not token: raise HTTPException(status_code=401, detail="Unauthorized")
+async def relationship_graph(request: Request, body: RepoBody = Body(...)):
+    _check_csrf_origin(request)
+    token = _get_token(request)
     headers = {"Authorization": f"Bearer {token}", "Accept": GITHUB_HEADERS_ACCEPT}
-    body = await request.json()
-    owner, repo = body.get("owner"), body.get("repo")
+    owner, repo = body.owner, body.repo
     
     async with httpx.AsyncClient() as client:
         tree_info = await fetch_repo_tree_and_metadata(client, owner, repo, headers)
@@ -789,4 +934,4 @@ async def relationship_graph(request: Request):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=not IS_PROD)

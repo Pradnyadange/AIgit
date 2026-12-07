@@ -62,3 +62,12 @@ CURSOR_RULES.md
 
 # Local context filter benchmark inputs (scraped pages)
 /evals/context_filter/runs/
+
+# Security audit report (never commit)
+AUDIT.md
+
+# Local SQLite databases (never commit)
+*.db
+*.sqlite
+
+

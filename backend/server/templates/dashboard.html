@@ -5,6 +5,7 @@
     <meta charset="UTF-8">
     <title>Dashboard - DevAgent Intelligence Suite</title>
     <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+    <script src="/static/purify.min.js"></script>
     <script>
         mermaid.initialize({ startOnLoad: false, theme: 'dark' });
     </script>
@@ -672,11 +673,28 @@
                     card.className = "repo-card";
                     card.id = `repo-card-${repo.full_name.replace('/', '-')}`;
                     card.onclick = () => selectRepository(repo.full_name);
-                    card.innerHTML = `
-                        <div class="repo-card-header"><span>📂 ${repo.name}</span> <span class="repo-badge">${repo.private ? 'Private' : 'Public'}</span></div>
-                        <p class="repo-desc">${repo.description || 'No description provided.'}</p>
-                        <div style="font-size: 10px; color: var(--text-muted); display: flex; justify-content: space-between;"><span>⭐ ${repo.language}</span> <span>Active</span></div>
-                    `;
+                    const header = document.createElement("div");
+                    header.className = "repo-card-header";
+                    const nameSpan = document.createElement("span");
+                    nameSpan.textContent = `📂 ${repo.name}`;
+                    const badgeSpan = document.createElement("span");
+                    badgeSpan.className = "repo-badge";
+                    badgeSpan.textContent = repo.private ? "Private" : "Public";
+                    header.append(nameSpan, badgeSpan);
+
+                    const descP = document.createElement("p");
+                    descP.className = "repo-desc";
+                    descP.textContent = repo.description || "No description provided.";
+
+                    const metaDiv = document.createElement("div");
+                    metaDiv.style.cssText = "font-size: 10px; color: var(--text-muted); display: flex; justify-content: space-between;";
+                    const langSpan = document.createElement("span");
+                    langSpan.textContent = `⭐ ${repo.language}`;
+                    const activeSpan = document.createElement("span");
+                    activeSpan.textContent = "Active";
+                    metaDiv.append(langSpan, activeSpan);
+
+                    card.append(header, descP, metaDiv);
                     container.appendChild(card);
                 });
                 selectRepository(repos[0].full_name);
@@ -693,11 +711,26 @@
                     card.className = "repo-card";
                     card.id = `repo-card-${repo.full_name.replace('/', '-')}`;
                     card.onclick = () => selectRepository(repo.full_name);
-                    card.innerHTML = `
-                        <div class="repo-card-header"><span>📂 ${repo.name}</span> <span class="repo-badge">Public</span></div>
-                        <p class="repo-desc">${repo.description}</p>
-                        <div style="font-size: 10px; color: var(--text-muted);"><span>⭐ ${repo.language}</span></div>
-                    `;
+                    const header = document.createElement("div");
+                    header.className = "repo-card-header";
+                    const nameSpan = document.createElement("span");
+                    nameSpan.textContent = `📂 ${repo.name}`;
+                    const badgeSpan = document.createElement("span");
+                    badgeSpan.className = "repo-badge";
+                    badgeSpan.textContent = "Public";
+                    header.append(nameSpan, badgeSpan);
+
+                    const descP = document.createElement("p");
+                    descP.className = "repo-desc";
+                    descP.textContent = repo.description;
+
+                    const metaDiv = document.createElement("div");
+                    metaDiv.style.cssText = "font-size: 10px; color: var(--text-muted);";
+                    const langSpan = document.createElement("span");
+                    langSpan.textContent = `⭐ ${repo.language}`;
+                    metaDiv.appendChild(langSpan);
+
+                    card.append(header, descP, metaDiv);
                     container.appendChild(card);
                 });
                 selectRepository(fallbackRepos[0].full_name);
@@ -719,7 +752,11 @@
             fetch(`/api/repo/health?owner=${owner}&repo=${repo}`)
                 .then(res => res.json())
                 .then(health => {
-                    document.getElementById("healthScoreBig").innerHTML = `${health.overall} <span>/100 🟢 [${health.commit_sha}]</span>`;
+                    const healthEl = document.getElementById("healthScoreBig");
+                    healthEl.textContent = `${health.overall} `;
+                    const healthSpan = document.createElement("span");
+                    healthSpan.textContent = `/100 🟢 [${health.commit_sha}]`;
+                    healthEl.appendChild(healthSpan);
                     document.getElementById("metricQuality").innerText = `${health.code_quality}/100`;
                     document.getElementById("metricArch").innerText = `${health.architecture}/100`;
                     document.getElementById("metricSec").innerText = `${health.security}/100`;
@@ -802,6 +839,14 @@
             return html;
         }
 
+        function renderSafeMarkdown(el, mdText) {
+            if (window.DOMPurify && typeof window.DOMPurify.sanitize === "function") {
+                el.innerHTML = window.DOMPurify.sanitize(formatMarkdownToHtml(mdText));
+            } else {
+                el.textContent = mdText || "";
+            }
+        }
+
         function sendCopilotQuery() {
             const query = document.getElementById("copilotPromptInput").value.trim();
             if (!query || !currentSelectedRepo) { alert("Select repository and enter query."); return; }
@@ -809,19 +854,19 @@
             const rc = document.getElementById("result-container");
             const rf = document.getElementById("report-content");
             rc.style.display = "block"; rc.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            rf.innerHTML = "🤖 Running DevAgent Intelligence analysis...";
+            rf.textContent = "🤖 Running DevAgent Intelligence analysis...";
 
             fetch('/api/agent/query', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ query, owner, repo })
-            }).then(res => res.json()).then(data => { rf.innerHTML = formatMarkdownToHtml(data.answer); });
+            }).then(res => res.json()).then(data => { renderSafeMarkdown(rf, data.answer); });
         }
 
         function openSimpleModal(title, endpoint) {
             if (!currentSelectedRepo) { alert("Select repository first."); return; }
             const [owner, repo] = currentSelectedRepo.split("/");
             document.getElementById("modalFeatureTitle").innerText = `Agent Report: ${title} (${currentSelectedRepo})`;
-            document.getElementById("modalFeatureBody").innerHTML = "Running snapshot analysis & gathering evidence...";
+            document.getElementById("modalFeatureBody").textContent = "Running snapshot analysis & gathering evidence...";
             document.getElementById("featureModal").style.display = "flex";
 
             fetch(endpoint, {
@@ -829,7 +874,7 @@
                 body: JSON.stringify({ owner, repo })
             }).then(res => res.json()).then(data => {
                 modalLatestText = data.analysis;
-                document.getElementById("modalFeatureBody").innerHTML = formatMarkdownToHtml(data.analysis);
+                renderSafeMarkdown(document.getElementById("modalFeatureBody"), data.analysis);
             });
         }
 
@@ -864,7 +909,7 @@
             }
 
             document.getElementById("modalFeatureTitle").innerText = `Agent Report: ${currentInteractiveMode.toUpperCase()} (${currentSelectedRepo})`;
-            document.getElementById("modalFeatureBody").innerHTML = "Executing incremental AI-Git workflow...";
+            document.getElementById("modalFeatureBody").textContent = "Executing incremental AI-Git workflow...";
             document.getElementById("featureModal").style.display = "flex";
 
             fetch(endpoint, {
@@ -872,7 +917,7 @@
                 body: JSON.stringify(payload)
             }).then(res => res.json()).then(data => {
                 modalLatestText = data.analysis;
-                document.getElementById("modalFeatureBody").innerHTML = formatMarkdownToHtml(data.analysis);
+                renderSafeMarkdown(document.getElementById("modalFeatureBody"), data.analysis);
             });
         }
 

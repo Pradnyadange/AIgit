@@ -40,3 +40,15 @@
    ```bash
    git clone [https://github.com/Pradnyadange/DevAgent.git](https://github.com/Pradnyadange/DevAgent.git)
    cd DevAgent
+
+## Acknowledgements & Attribution
+
+AIgit is an independent project built upon and inspired by [GPT Researcher](https://github.com/assafelovic/gpt-researcher), originally developed by Assaf Elovic and contributors.
+GPT Researcher is distributed under the Apache License 2.0.
+AIgit includes modifications, extensions, and independently developed functionality that transform the original research agent into an AI-powered Git intelligence and code analysis platform.
+
+- **Original Project:** https://github.com/assafelovic/gpt-researcher
+- **Original License:** Apache License 2.0
+- **Modified Project:** AIgit
+
+This project is not officially affiliated with or endorsed by GPT Researcher or its original maintainers.

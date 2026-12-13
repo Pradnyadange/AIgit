@@ -70,6 +70,22 @@ app.add_middleware(
     max_age=86400,
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy-Report-Only"] = (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' https://avatars.githubusercontent.com data:;"
+    )
+    return response
+
 # Server-side token store: maps opaque session_id -> {"token": str, "expires_at": float}
 _SERVER_SESSIONS: dict[str, dict] = {}
 SESSION_TTL_SECONDS = 86400
@@ -282,19 +298,13 @@ async def read_root(request: Request, error: str = None):
 
 
 @app.get("/privacy", response_class=HTMLResponse)
-async def privacy_policy():
-    return HTMLResponse(
-        "<h1>Privacy Policy</h1><p>DevAgent processes your GitHub repository metadata and queries only while your session is active. "
-        "You can delete your stored preferences at any time via <code>DELETE /api/user/data</code>.</p>"
-    )
+async def privacy_policy(request: Request):
+    return templates.TemplateResponse(request, "privacy.html", {"request": request})
 
 
 @app.get("/terms", response_class=HTMLResponse)
-async def terms_of_service():
-    return HTMLResponse(
-        "<h1>Terms of Service</h1><p>DevAgent is provided as-is for repository analysis and code Q&amp;A. "
-        "Do not submit secrets or credentials you are not authorized to share.</p>"
-    )
+async def terms_of_service(request: Request):
+    return templates.TemplateResponse(request, "terms.html", {"request": request})
 
 @app.post("/login")
 async def login(request: Request, token: str = Form(...)):

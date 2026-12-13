@@ -217,3 +217,16 @@ dev = [
     "types-markdown>=3.8.0.20250415",
     "types-requests>=2.32.0.20250515",
 ]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+files = ["backend/server/devagent", "backend/server/app.py"]

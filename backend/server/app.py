@@ -26,9 +26,16 @@ from google import genai
 # Application configuration
 # ---------------------------------------------------------------------------
 
+from .devagent.config import get_settings
+from .devagent.routes.auth import router as auth_router
+from .devagent.routes.graph import router as graph_router
+from .devagent.routes.pr import router as pr_router
+from .devagent.routes.webhooks import router as webhooks_router
+
 logger = logging.getLogger("devagent")
 logging.basicConfig(level=logging.INFO)
 
+_settings = get_settings()
 IS_PROD = os.environ.get("ENV", "development").lower() == "production"
 
 app = FastAPI(
@@ -37,6 +44,10 @@ app = FastAPI(
     redoc_url=None if IS_PROD else "/redoc",
     openapi_url=None if IS_PROD else "/openapi.json",
 )
+app.include_router(auth_router)
+app.include_router(graph_router)
+app.include_router(pr_router)
+app.include_router(webhooks_router)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
@@ -817,22 +828,7 @@ async def change_risk_radar(request: Request, body: RepoBody = Body(...)):
 async def self_verifying_agent(request: Request, body: RepoBody = Body(...)):
     _check_csrf_origin(request)
     _get_token(request)
-    owner, repo = body.owner, body.repo
-    return {
-        "analysis": (
-            f"### Self-Verifying Agent Pipeline ({owner}/{repo})\n\n"
-            "```mermaid\n"
-            "graph TD\n"
-            "    V1[Source Code Extraction] --> V2[Evidence Grounding Engine]\n"
-            "    V2 --> V3{Integrity Check}\n"
-            "    V3 -->|Verified| V4[Commit-Pinned Permalink Generation]\n"
-            "    V3 -->|Unverified| V5[Flagged for Review]\n"
-            "```\n\n"
-            "#### 🤖 Verification Status\n"
-            "- **Classification:** **Verified**\n"
-            "- **Integrity Result:** All presented findings are successfully backed by commit-pinned source references."
-        )
-    }
+    raise HTTPException(status_code=501, detail="self-verifying-agent is not implemented")
 
 @app.post("/api/repo/dependency-analyzer")
 async def dependency_analyzer(request: Request, body: RepoBody = Body(...)):

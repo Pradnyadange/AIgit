@@ -870,32 +870,52 @@ async def architecture_visualizer(request: Request, body: RepoBody = Body(...)):
     token = _get_token(request)
     headers = {"Authorization": f"Bearer {token}", "Accept": GITHUB_HEADERS_ACCEPT}
     owner, repo = body.owner, body.repo
-    
+
     async with httpx.AsyncClient() as client:
         tree_info = await fetch_repo_tree_and_metadata(client, owner, repo, headers)
         files = tree_info["files"]
-    
-    file_extensions = list(set([os.path.splitext(f)[1] for f in files if os.path.splitext(f)[1]]))
-    
+
+    file_extensions = sorted({os.path.splitext(f)[1] for f in files if os.path.splitext(f)[1]})
+
+    # Group files by top-level directory vs root files
+    dir_files: dict[str, list[str]] = defaultdict(list)
+    root_files: list[str] = []
+    for f in files:
+        if "/" in f:
+            top = f.split("/", 1)[0]
+            if not top.startswith("."):
+                dir_files[top].append(f)
+        elif not f.startswith("."):
+            root_files.append(f)
+
+    top_dirs = sorted(dir_files.items(), key=lambda kv: len(kv[1]), reverse=True)[:6]
+
+    mermaid_lines = ["graph TD", f'    ROOT["{owner}/{repo} ({len(files)} files)"]']
+    for idx, rf in enumerate(root_files[:4]):
+        safe_rf = rf.replace('"', "'")
+        mermaid_lines.append(f'    R{idx}["{safe_rf}"]')
+        mermaid_lines.append(f"    ROOT --> R{idx}")
+
+    for d_idx, (d_name, d_list) in enumerate(top_dirs):
+        safe_dir = re.sub(r"[^A-Za-z0-9_]", "_", d_name)
+        mermaid_lines.append(f'    subgraph {safe_dir}["{d_name}/ ({len(d_list)} files)"]')
+        for f_idx, f_path in enumerate(d_list[:3]):
+            short = f_path.split("/", 1)[1] if "/" in f_path else f_path
+            safe_short = short.replace('"', "'")
+            mermaid_lines.append(f'        D{d_idx}_{f_idx}["{safe_short}"]')
+        mermaid_lines.append("    end")
+        mermaid_lines.append(f"    ROOT --> D{d_idx}_0")
+
+    mermaid_block = "\n".join(mermaid_lines)
+
     return {
         "analysis": (
             f"### Multi-Node Architecture Visualizer ({owner}/{repo})\n\n"
-            "```mermaid\n"
-            "graph TD\n"
-            "    subgraph Client & Interface Layer\n"
-            "        A1[Frontend / UI Components] --> A2[API Gateway / Endpoints]\n"
-            "    end\n"
-            "    subgraph Core Processing Engine\n"
-            "        A2 --> B1[Retrieval & Parsing Pipeline]\n"
-            "        B1 --> B2[Evidence Classification Engine]\n"
-            "    end\n"
-            "    subgraph Storage & Persistence\n"
-            "        B2 --> C1[SQLite State & Cache]\n"
-            "        B2 --> C2[Commit-Pinned Snapshot Store]\n"
-            "    end\n"
-            "```\n\n"
+            f"```mermaid\n{mermaid_block}\n```\n\n"
             f"#### 🏛️ Repository Architecture Insights\n"
-            f"- **Detected File Types:** `{', '.join(file_extensions[:6])}`\n"
+            f"- **Total Files Scanned:** {len(files)}\n"
+            f"- **Top Modules:** `{', '.join(d for d, _ in top_dirs) or 'root-only'}`\n"
+            f"- **Detected File Types:** `{', '.join(file_extensions[:8])}`\n"
             "- **Classification:** **Verified** (Derived from live file tree traversal)."
         )
     }
